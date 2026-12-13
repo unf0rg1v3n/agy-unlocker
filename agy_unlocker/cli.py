@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import subprocess
@@ -10,9 +11,10 @@ import sys
 import urllib.request
 from typing import List, Optional, Tuple
 
-from . import __version__, detect, proxyenv
+from . import __version__, detect, gosyms, proxyenv
 from .envcfg import Settings, load_settings
 from .patchers import base, cli_bin, langserver
+from .patchers.base import BytePattern
 
 CLI_PROCESS_NAMES = ("agy.exe", "agy")
 UI_PROCESS_NAMES = ("language_server.exe", "language_server", "Antigravity.exe", "antigravity")
@@ -63,6 +65,12 @@ def build_parser() -> argparse.ArgumentParser:
     doctor = sub.add_parser("doctor", help="диагностика: компоненты, патчи, прокси, сетевой выход")
     common(doctor)
     doctor.add_argument("--no-net", action="store_true", help="не проверять внешний IP")
+
+    diagnose = sub.add_parser(
+        "diagnose",
+        help="отчёт для разработчика: отпечаток бинарника и байты вокруг кандидатов",
+    )
+    common(diagnose)
 
     run = sub.add_parser(
         "run",
@@ -116,6 +124,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "status": cmd_status,
         "restore": cmd_restore,
         "doctor": cmd_doctor,
+        "diagnose": cmd_diagnose,
         "run": cmd_run,
         "proxy": cmd_proxy,
     }
@@ -200,7 +209,7 @@ def cmd_patch(args: argparse.Namespace, settings: Settings, shell: str) -> int:
             continue
         print_layers(statuses)
         if all(st.status in ("not_found", "foreign") for st in statuses):
-            print("    [!] ни один слой не применим — пришлите вывод 'status' разработчику")
+            print("    [!] ни один слой не применим — пришлите разработчику вывод 'diagnose'")
             rc = 1
         if kind == "cli" and info.shim and not dry_run:
             if assume_yes or confirm("    убрать сторонний посредник (сохраним его как .xbox-shim.bak)? [y/N]: "):
@@ -285,6 +294,95 @@ def cmd_status(args: argparse.Namespace, settings: Settings, shell: str) -> int:
         return 2
     print()
     print(f"Патч: {shell_command(shell, 'patch')}    Откат: {shell_command(shell, 'restore')}")
+    return 0
+
+
+DIAGNOSE_PROBES = {
+    "x64": [
+        BytePattern("80 78 08 00 74 ??"),
+        BytePattern("80 78 08 00 0f 84"),
+    ],
+    "arm64": [
+        BytePattern("?? 20 40 39"),
+    ],
+}
+PROBE_CONTEXT_BEFORE = 8
+PROBE_CONTEXT_AFTER = 24
+PROBE_MAX_HITS = 6
+
+
+def cmd_diagnose(args: argparse.Namespace, settings: Settings, shell: str) -> int:
+    """Отчёт для разработчика, когда patch пишет «сигнатура не найдена».
+
+    Печатает отпечаток бинарника, состояние слоёв и сырые байты вокруг
+    похожих на гейт мест. Разработчик по такому отчёту снимает новую
+    сигнатуру, не имея доступа к сборке пользователя.
+    """
+    print(f"agy-unlocker {__version__} — отчёт для разработчика")
+    found_any = False
+    for kind, info in resolve_targets(args.component, settings):
+        if info is None:
+            continue
+        found_any = True
+        path = target_path(kind, info)
+        print(f"\n=== {target_title(kind)} ===")
+        print(f"    бинарник: {path}")
+        try:
+            data = path.read_bytes()
+        except OSError as exc:
+            print(f"    [ERR] не удалось прочитать файл: {exc}")
+            continue
+        pe = gosyms.parse_pe(data)
+        arch = gosyms.ARCH_NAMES.get(pe.machine, f"machine {pe.machine:#x}") if pe else "?"
+        syms = gosyms.parse_symbols(data, pe) if pe else None
+        digest = hashlib.sha256(data).hexdigest()[:16]
+        print(f"    размер:   {base._fmt_size(len(data))}  sha256:{digest}…  arch: {arch}")
+        build = gosyms.build_info(data)
+        if build:
+            print(f"    сборка Go: {build}")
+        if syms:
+            print(f"    символы Go: {len(syms.names)} функций (pclntab прочитан)")
+        else:
+            print("    символы Go: не удалось прочитать pclntab (имена функций будут «?»)")
+
+        patcher = cli_bin if kind == "cli" else langserver
+        try:
+            statuses = patcher.scan(path)
+        except OSError as exc:
+            print(f"    [ERR] не удалось прочитать файл: {exc}")
+            continue
+        print("    слои патча:")
+        for status in statuses:
+            mark = STATUS_MARK.get(status.status, status.status)
+            detail = f" — {status.detail}" if status.detail else ""
+            print(f"      {mark}: {status.name}{detail}")
+
+        if kind != "ui":
+            continue
+        probes = DIAGNOSE_PROBES.get(arch, [])
+        if not probes:
+            print(f"    [??] нет пробных сигнатур для архитектуры {arch}")
+            continue
+        for probe in probes:
+            hits = probe.find_all(data)
+            label = probe.tokens and " ".join(
+                "??" if tok is None else f"{tok:02x}" for tok in probe.tokens
+            )
+            print(f"    пробы {label}: {len(hits)} вхождений")
+            for off in hits[:PROBE_MAX_HITS]:
+                va = gosyms.off_to_va(pe, off) if pe else None
+                name = gosyms.enclosing_name(syms, va)
+                start = max(0, off - PROBE_CONTEXT_BEFORE)
+                end = min(len(data), off + PROBE_CONTEXT_AFTER)
+                print(f"      off {off:#010x} va {va and f'{va:#x}' or '?'} func: {name or '?'}")
+                print(f"        байты: {data[start:end].hex(' ')}")
+            if len(hits) > PROBE_MAX_HITS:
+                print(f"      … и ещё {len(hits) - PROBE_MAX_HITS}")
+    if not found_any:
+        print("Компоненты Antigravity не найдены.")
+        return 2
+    print()
+    print("Пришлите весь вывод этой команды разработчику (github.com/unf0rg1v3n/agy-unlocker).")
     return 0
 
 

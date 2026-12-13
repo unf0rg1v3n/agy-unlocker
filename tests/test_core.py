@@ -2,13 +2,14 @@
 
 import io
 import os
+import struct
 import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from agy_unlocker import cli, detect, proxyenv
+from agy_unlocker import cli, detect, gosyms, proxyenv
 from agy_unlocker.envcfg import Settings, _parse_dotenv
 from agy_unlocker.patchers import base, cli_bin, langserver
 
@@ -70,6 +71,148 @@ class StringLayerTests(unittest.TestCase):
         updated, status = layer(b"\x00" * 32)
         self.assertIsNone(updated)
         self.assertEqual(status.status, "foreign")
+
+
+class LangserverV2GateTests(unittest.TestCase):
+    """Новые сборки (2.40+): доступ к стеку через disp32 вместо disp8."""
+
+    SEQ_X64_V2 = bytes.fromhex(
+        "807808007447" + "488b942490000000" + "48895060" + "488b942498000000" + "48895068"
+    )
+    SEQ_ARM64_V2 = bytes.fromhex("64204039a4010036e4174aa9641406a9")
+
+    def test_x64_v2_gate_patches_and_is_idempotent(self):
+        layer = base.gate_layer(langserver.GATE_X64_V2)
+        blob = b"\x90" * 8 + self.SEQ_X64_V2 + b"\x90" * 8
+        updated, status = layer(blob)
+        self.assertEqual(status.status, "patched")
+        self.assertIn(bytes.fromhex("c64008019090"), updated)
+        # v1-слой на новой сборке молчит
+        _, old_status = base.gate_layer(langserver.GATE_X64)(blob)
+        self.assertEqual(old_status.status, "not_found")
+        # повторный запуск: уже пропатчено
+        _, second = base.gate_layer(langserver.GATE_X64_V2)(updated)
+        self.assertEqual(second.status, "already")
+
+    def test_x64_v1_gate_not_confused_by_v2_bytes(self):
+        layer = base.gate_layer(langserver.GATE_X64)
+        blob = b"\x90" * 8 + self.SEQ_X64_V2 + b"\x90" * 8
+        _, status = layer(blob)
+        self.assertEqual(status.status, "not_found")
+
+    def test_arm64_v2_gate_patches(self):
+        layer = base.gate_layer(langserver.GATE_ARM64_V2)
+        blob = b"\x00" * 8 + self.SEQ_ARM64_V2 + b"\x00" * 8
+        updated, status = layer(blob)
+        self.assertEqual(status.status, "patched")
+        self.assertIn(bytes.fromhex("2800805264200039"), updated)
+        _, second = base.gate_layer(langserver.GATE_ARM64_V2)(updated)
+        self.assertEqual(second.status, "already")
+
+    def test_apply_reports_all_four_layers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "language_server.exe"
+            path.write_bytes(b"\x90" * 8 + self.SEQ_X64_V2 + b"\x90" * 8)
+            statuses = langserver.apply(path, dry_run=True)
+            self.assertEqual(len(statuses), 4)
+            self.assertEqual(statuses[0].status, "not_found")
+            self.assertEqual(statuses[1].status, "would-patch")
+            self.assertEqual(statuses[2].status, "not_found")
+            self.assertEqual(statuses[3].status, "not_found")
+
+
+class GoSymbolsTests(unittest.TestCase):
+    @staticmethod
+    def _synthetic() -> bytes:
+        """Синтетический pclntab: 2 функции, layout как в go1.20+."""
+        header = b"\xf1\xff\xff\xff\x00\x00\x01\x08"
+        fields = struct.pack(
+            "<9q",
+            2,  # nfunc
+            1,  # nfiles
+            0x140001000,  # textStart
+            128,  # funcnameOffset
+            160,  # cuOffset
+            192,  # filetabOffset
+            224,  # pctabOffset
+            256,  # pclnOffset (functab отсюда)
+            0,
+        )
+        names = b"my/pkg.FuncOne\x00my/pkg.(*Other).FuncTwo\x00"
+        functab = (
+            struct.pack("<II", 0x0, 24)  # entry 0x0 -> _func at fbase+24
+            + struct.pack("<II", 0x40, 32)  # entry 0x40 -> _func at fbase+32
+            + struct.pack("<II", 0x80, 0)  # хвост-граница
+        )
+        func0 = struct.pack("<ii", 0x0, 0)  # entryoff, nameOff
+        func1 = struct.pack("<ii", 0x40, 15)  # nameOff: вторая строка имён
+        blob = bytearray(header + fields)
+        blob += b"\x00" * (128 - len(blob))
+        blob += names
+        blob += b"\x00" * (256 - len(blob))
+        blob += functab
+        blob += func0 + func1
+        return bytes(blob)
+
+    def test_parse_symbols_and_enclosing(self):
+        blob = self._synthetic()
+        pe = gosyms.PeInfo(
+            machine=0x8664,
+            imagebase=0x140000000,
+            sections=[(0, len(blob), 0x1000)],
+        )
+        syms = gosyms.parse_symbols(blob, pe, min_nfunc=2)
+        self.assertIsNotNone(syms)
+        self.assertEqual(syms.names[0], "my/pkg.FuncOne")
+        # VA первой функции
+        self.assertEqual(gosyms.enclosing_name(syms, 0x140001000), "my/pkg.FuncOne")
+        # VA внутри второй функции (entry 0x40..0x80)
+        self.assertEqual(gosyms.enclosing_name(syms, 0x140001041), "my/pkg.(*Other).FuncTwo")
+        self.assertIsNone(gosyms.enclosing_name(syms, 0x140009000))
+
+    def test_parse_pe_rejects_non_pe(self):
+        self.assertIsNone(gosyms.parse_pe(b"not a pe file at all"))
+
+    def test_build_info(self):
+        blob = b"\xff Go buildinf:" + b"\x00" * 16 + b"go1.28-20261207-RC00 cl/123 +abc\x00"
+        self.assertIn("go1.28-20261207-RC00", gosyms.build_info(blob))
+        self.assertIsNone(gosyms.build_info(b"no build info here"))
+
+
+class DiagnoseTests(unittest.TestCase):
+    @staticmethod
+    def _fake_pe(seq: bytes) -> bytes:
+        """Мини-PE с одной секцией: достаточно, чтобы parse_pe определил arch."""
+        raw_off = 512
+        dos = bytearray(0x40)
+        dos[0:2] = b"MZ"
+        struct.pack_into("<I", dos, 0x3C, 0x40)
+        pe = bytearray()
+        pe += b"PE\x00\x00"
+        pe += struct.pack("<HHIIIHH", 0x8664, 1, 0, 0, 0, 240, 0x22)
+        opt = struct.pack("<H", 0x20B) + b"\x00" * 22 + struct.pack("<Q", 0x140000000)
+        pe += opt.ljust(240, b"\x00")
+        pe += b".text\x00\x00\x00" + struct.pack("<IIII", len(seq) + 16, 0x1000, len(seq) + 16, raw_off)
+        pe += b"\x00" * 16
+        blob = bytearray(dos + pe)
+        blob[raw_off : raw_off + len(seq)] = seq
+        return bytes(blob)
+
+    def test_diagnose_reports_layers_and_probes(self):
+        seq = bytes.fromhex("807808007447488b94249000000048895060")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "language_server.exe"
+            path.write_bytes(self._fake_pe(b"\x90" * 16 + seq + b"\x90" * 16))
+            output = io.StringIO()
+            with mock.patch.dict(os.environ, {"AGY_LANGSERVER_PATH": str(path)}), \
+                    redirect_stdout(output):
+                rc = cli.main(["--shell", "cmd", "diagnose"])
+        self.assertEqual(rc, 0)
+        text = output.getvalue()
+        self.assertIn("arch: x64", text)
+        self.assertIn("v2 (x64)", text)
+        self.assertIn("пробы 80 78 08 00 74 ??", text)
+        self.assertIn("func: ?", text)  # pclntab в мини-PE нет: имена функций «?»
 
 
 class BackupTests(unittest.TestCase):
